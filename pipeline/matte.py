@@ -54,6 +54,9 @@ def region_matte(img, edge_frac: float = 0.03, band: int = 4,
     b = max(6, int(round(min(h, w) * edge_frac)))
     ring = np.concatenate([m[:b].ravel(), m[-b:].ravel(), m[:, :b].ravel(), m[:, -b:].ravel()])
     ground = float(np.median(ring))
+    ring_px = np.concatenate([rgb[:b].reshape(-1, 3), rgb[-b:].reshape(-1, 3),
+                              rgb[:, :b].reshape(-1, 3), rgb[:, -b:].reshape(-1, 3)])
+    ground_rgb = np.median(ring_px, axis=0)
     if ground < 1e-3:
         # No magenta ground detected - leave fully opaque (region_cut warns).
         rgba = np.dstack([rgb, np.ones((h, w, 1), np.float32)])
@@ -102,10 +105,52 @@ def region_matte(img, edge_frac: float = 0.03, band: int = 4,
     alpha = np.where(fg_sure, 1.0, alpha)
 
     color = rgb.copy()
+    if np.any(unknown):
+        # Dark-ground edge fidelity: some image models (measured: Gemini
+        # nano-banana-3) blend the ground into the dark outline feather,
+        # yielding dark-magenta rim pixels (e.g. RGB(127,40,120)) whose m sits
+        # just above t_lo, so the band formula gives them a near-opaque alpha
+        # and the cutout keeps a purple outline. Cap band-pixel alpha by the
+        # pixel's ground FRACTION, k = m / ground - brightness-invariant, so
+        # the cap holds for both bright and dark ground blends. The hue gate
+        # (R-G and B-G both clearly positive, R/B balanced) excludes red bills
+        # and warm plumage, whose B sits at or below G.
+        #
+        # Apply to the whole in-band rim (a superset of `unknown`): pixels can
+        # be classified as foreground interior even while ground-blended -
+        # measured on a flight-pose render, dark rim pixels with m just BELOW
+        # t_lo are not ground candidates, get absorbed into the bird region,
+        # and then skip the cap when the classified edge sits inside them.
+        # The rim runs DEEPER than `unknown` (double band, floor 8 px): the
+        # escapee measured on that flight-pose render sat 3-8 px inside the
+        # classified silhouette edge - the contractor blends ground into a
+        # feather that reaches further in than the trimap's band erosion.
+        #
+        # Alpha alone is not enough: a translucent ground-blende colour still
+        # reads purple over a light page. So the same pixels get UNMIXED. A
+        # band pixel flagged by the hue gate is modelled as an alpha blend of
+        # ink over the measured ground colour, p = k*ground_rgb + (1-k)*ink;
+        # solving for ink gives (p - k*ground_rgb)/(1 - k) with the same k.
+        # k is clamped at 0.95 so near-pure ground cannot amplify noise; the
+        # frac >= 0.10 gate leaves honest ink pixels (k ~ 0) untouched.
+        hue = (R - G > 0.05) & (B - G > 0.05) & (np.abs(R - B) < 0.40)
+        frac = np.clip(m / max(ground, 1e-6), 0.0, 1.0)
+        inner = fg & ~ndi.binary_erosion(fg, struct, iterations=max(2 * band, 8))
+        edge = unknown | inner
+        cap = np.where(hue, 1.0 - frac, 1.0)
+        alpha = np.where(edge, np.minimum(alpha, cap), alpha)
+        k = np.clip(frac, 0.0, 0.95)
+        denom = np.maximum(1.0 - k, 0.05)
+        unmix = edge & hue & (frac >= 0.10)
+        for c in range(3):
+            un = np.clip((color[..., c] - k * ground_rgb[c]) / denom, 0.0, 1.0)
+            color[..., c] = np.where(unmix, un, color[..., c])
     if despill:
         spill = m * (1.0 - alpha)  # magenta-ness, only where transparent-leaning
-        color[..., 0] = np.clip(R - spill, 0.0, 1.0)
-        color[..., 2] = np.clip(B - spill, 0.0, 1.0)
+        # Operate on `color`, not the raw R/B, so the ground-unmixed band
+        # pixels above are not overwritten back to their blended colour.
+        color[..., 0] = np.clip(color[..., 0] - spill, 0.0, 1.0)
+        color[..., 2] = np.clip(color[..., 2] - spill, 0.0, 1.0)
 
     rgba = np.dstack([color, alpha[..., None]])
     return Image.fromarray(np.round(np.clip(rgba, 0, 1) * 255).astype(np.uint8), "RGBA")
